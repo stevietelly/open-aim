@@ -4,12 +4,29 @@ export function isKuronamiVandal(id) {
 
 export function applyKuronamiMaps(material, mode) {
   if (!mode) return;
+  const sheriffWater = mode === 'sheriff-white-water' || mode === 'sheriff-black-water';
+  if (sheriffWater) material.userData.kuronamiSheriffWaterTime = { value: 0 };
   material.customProgramCacheKey = () => 'kuronami-vandal-' + mode;
   material.onBeforeCompile = shader => {
     if (mode === 'decal') {
       shader.fragmentShader = shader.fragmentShader.replace('#include <emissivemap_fragment>',
         'totalEmissiveRadiance *= diffuseColor.a;');
       return;
+    }
+    if (mode === 'legion-edge') {
+      // The shared blade has no emissive mask. Use its bind-space bevel so the
+      // highlight follows the mesh through equip, inspect and reload.
+      const varying = 'varying vec3 vLegionBind;\n';
+      shader.vertexShader = varying + shader.vertexShader.replace('#include <begin_vertex>',
+        '#include <begin_vertex>\nvLegionBind = position;');
+      shader.fragmentShader = varying + shader.fragmentShader.replace('#include <emissivemap_fragment>', `
+        float legionTip = smoothstep(61.0, 72.0, vLegionBind.x);
+        float legionBevel = 1.0 - smoothstep(0.0, 0.96, abs(vLegionBind.y));
+        float legionFacet = smoothstep(-3.0, 4.6, vLegionBind.z);
+        float legionGlow = legionTip * (0.085 + 0.14 * legionFacet + 0.94 * legionBevel);
+        totalEmissiveRadiance *= legionGlow;
+        totalEmissiveRadiance += vec3(0.32 * legionTip * pow(legionBevel, 4.0));
+      `);
     }
     // Keep the original packed textures and sample their Unreal channels directly.
     shader.fragmentShader = shader.fragmentShader
@@ -18,7 +35,26 @@ export function applyKuronamiMaps(material, mode) {
       .replace('#include <emissivemap_fragment>',
         'vec3 kuronamiAem = texture2D(aoMap, vAoMapUv).rgb;\ntotalEmissiveRadiance *= kuronamiAem.g;');
 
-    if (mode === 'standard-steel') {
+    if (mode === 'sheriff-white-steel') {
+      // Restore the bright silver-white atlas under the trainer's darker lighting.
+      shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>', `
+        vec3 silver = pow(max(diffuseColor.rgb, vec3(0.0)), vec3(.78)) * vec3(1.04, 1.04, 1.06);
+        outgoingLight = mix(outgoingLight, max(outgoingLight, silver), .78);
+        #include <opaque_fragment>
+      `);
+    } else if (mode === 'sheriff-white-water' || mode === 'sheriff-black-water') {
+      const glow = mode === 'sheriff-white-water' ? 'vec3(.48,.62,.85)' : 'vec3(.06,.10,.16)';
+      shader.uniforms.kuronamiSheriffWaterTime = material.userData.kuronamiSheriffWaterTime;
+      shader.fragmentShader = 'uniform float kuronamiSheriffWaterTime;\n' + shader.fragmentShader;
+      shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>', `
+        // Source material specifies tiling .35 and panner (.02, .08).
+        vec2 waterUv = fract(vEmissiveMapUv * .35 + vec2(.02,.08) * kuronamiSheriffWaterTime);
+        float foam = texture2D(emissiveMap, waterUv).r;
+        float vein = smoothstep(.18,.8,foam);
+        outgoingLight += ${glow} * (.22 + vein * .9);
+        #include <opaque_fragment>
+      `);
+    } else if (mode === 'standard-steel') {
       // The Standard atlas has authored steel reflections. Retain them where
       // the trainer's first-person environment would otherwise darken the metal.
       shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>', `
